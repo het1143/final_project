@@ -74,7 +74,7 @@ def seed_orders(cursor, orders):
 
         cursor.execute(
             "INSERT INTO orders (timestamp, cust_id, notes) VALUES (?, ?, ?);",
-            (order["timestamp"], customer_ids[phone], order.get("notes", "")),
+            (order["timestamp"], customer_ids[phone], order.get("notes") or ""),
         )
         order_id = cursor.lastrowid
 
