@@ -2,14 +2,29 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import sqlite3
 import time
-from typing import Optional
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Path as ApiPath,
+    Query,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from init_db import create_tables
 
 DB_PATH = Path(__file__).resolve().parent / "db.sqlite"
+SQLITE_INT_MIN = -(2**63)
+SQLITE_INT_MAX = 2**63 - 1
+
+ResourceId = Annotated[
+    int,
+    ApiPath(alias="id", ge=SQLITE_INT_MIN, le=SQLITE_INT_MAX),
+]
+SqliteInt = Annotated[int, Field(ge=SQLITE_INT_MIN, le=SQLITE_INT_MAX)]
 
 
 # Request and response models
@@ -60,10 +75,10 @@ class Item(BaseModel):
 
 
 class OrderPayload(BaseModel):
-    cust_id: int
-    items: list[int] = Field(default_factory=list)
-    notes: Optional[str] = ""
-    timestamp: Optional[int] = None
+    cust_id: SqliteInt
+    items: list[SqliteInt] = Field(default_factory=list)
+    notes: str | None = ""
+    timestamp: SqliteInt | None = None
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -117,6 +132,20 @@ def fetch_row_or_404(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
     return dict(row)
+
+
+def execute_unique_write(
+    conn: sqlite3.Connection, query: str, params: tuple, conflict_detail: str
+) -> int | None:
+    try:
+        cursor = conn.execute(query, params)
+        conn.commit()
+        return cursor.lastrowid
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=conflict_detail
+        ) from exc
 
 
 def build_order_response(conn: sqlite3.Connection, order_row: dict) -> dict:
@@ -190,12 +219,13 @@ def read_root():
 def create_customer(
     customer: CustomerPayload, conn: sqlite3.Connection = Depends(get_db)
 ):
-    cursor = conn.execute(
+    customer_id = execute_unique_write(
+        conn,
         "INSERT INTO customers (name, phone) VALUES (?, ?);",
         (customer.name, customer.phone),
+        "Customer with this phone number already exists",
     )
-    conn.commit()
-    return {"id": cursor.lastrowid, "name": customer.name, "phone": customer.phone}
+    return {"id": customer_id, "name": customer.name, "phone": customer.phone}
 
 
 @app.get("/customers", response_model=list[Customer])
@@ -212,36 +242,49 @@ def list_customers(
 
 
 @app.get("/customers/{id}", response_model=Customer)
-def get_customer(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def get_customer(
+    customer_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)
+):
     return fetch_row_or_404(
         conn,
         "SELECT id, name, phone FROM customers WHERE id = ?;",
-        (id,),
+        (customer_id,),
         "Customer not found",
     )
 
 
 @app.put("/customers/{id}", response_model=Customer)
 def update_customer(
-    id: int, customer: CustomerPayload, conn: sqlite3.Connection = Depends(get_db)
+    customer_id: ResourceId,
+    customer: CustomerPayload,
+    conn: sqlite3.Connection = Depends(get_db),
 ):
     fetch_row_or_404(
-        conn, "SELECT id FROM customers WHERE id = ?;", (id,), "Customer not found"
+        conn,
+        "SELECT id FROM customers WHERE id = ?;",
+        (customer_id,),
+        "Customer not found",
     )
-    conn.execute(
+    execute_unique_write(
+        conn,
         "UPDATE customers SET name = ?, phone = ? WHERE id = ?;",
-        (customer.name, customer.phone, id),
+        (customer.name, customer.phone, customer_id),
+        "Customer with this phone number already exists",
     )
-    conn.commit()
-    return {"id": id, "name": customer.name, "phone": customer.phone}
+    return {"id": customer_id, "name": customer.name, "phone": customer.phone}
 
 
 @app.delete("/customers/{id}")
-def delete_customer(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def delete_customer(
+    customer_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)
+):
     fetch_row_or_404(
-        conn, "SELECT id FROM customers WHERE id = ?;", (id,), "Customer not found"
+        conn,
+        "SELECT id FROM customers WHERE id = ?;",
+        (customer_id,),
+        "Customer not found",
     )
-    conn.execute("DELETE FROM customers WHERE id = ?;", (id,))
+    conn.execute("DELETE FROM customers WHERE id = ?;", (customer_id,))
     conn.commit()
     return {"detail": "Customer deleted"}
 
@@ -249,12 +292,13 @@ def delete_customer(id: int, conn: sqlite3.Connection = Depends(get_db)):
 # Item endpoints
 @app.post("/items", response_model=Item, status_code=status.HTTP_201_CREATED)
 def create_item(item: ItemPayload, conn: sqlite3.Connection = Depends(get_db)):
-    cursor = conn.execute(
+    item_id = execute_unique_write(
+        conn,
         "INSERT INTO items (name, price) VALUES (?, ?);",
         (item.name, item.price),
+        "Item with this name already exists",
     )
-    conn.commit()
-    return {"id": cursor.lastrowid, "name": item.name, "price": item.price}
+    return {"id": item_id, "name": item.name, "price": item.price}
 
 
 @app.get("/items", response_model=list[Item])
@@ -271,34 +315,39 @@ def list_items(
 
 
 @app.get("/items/{id}", response_model=Item)
-def get_item(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def get_item(item_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)):
     return fetch_row_or_404(
         conn,
         "SELECT id, name, price FROM items WHERE id = ?;",
-        (id,),
+        (item_id,),
         "Item not found",
     )
 
 
 @app.put("/items/{id}", response_model=Item)
-def update_item(id: int, item: ItemPayload, conn: sqlite3.Connection = Depends(get_db)):
+def update_item(
+    item_id: ResourceId,
+    item: ItemPayload,
+    conn: sqlite3.Connection = Depends(get_db),
+):
     fetch_row_or_404(
-        conn, "SELECT id FROM items WHERE id = ?;", (id,), "Item not found"
+        conn, "SELECT id FROM items WHERE id = ?;", (item_id,), "Item not found"
     )
-    conn.execute(
+    execute_unique_write(
+        conn,
         "UPDATE items SET name = ?, price = ? WHERE id = ?;",
-        (item.name, item.price, id),
+        (item.name, item.price, item_id),
+        "Item with this name already exists",
     )
-    conn.commit()
-    return {"id": id, "name": item.name, "price": item.price}
+    return {"id": item_id, "name": item.name, "price": item.price}
 
 
 @app.delete("/items/{id}")
-def delete_item(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def delete_item(item_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)):
     fetch_row_or_404(
-        conn, "SELECT id FROM items WHERE id = ?;", (id,), "Item not found"
+        conn, "SELECT id FROM items WHERE id = ?;", (item_id,), "Item not found"
     )
-    conn.execute("DELETE FROM items WHERE id = ?;", (id,))
+    conn.execute("DELETE FROM items WHERE id = ?;", (item_id,))
     conn.commit()
     return {"detail": "Item deleted"}
 
@@ -335,18 +384,23 @@ def list_orders(
     conn: sqlite3.Connection = Depends(get_db),
 ):
     rows = conn.execute(
-        "SELECT id, timestamp, cust_id, notes FROM orders ORDER BY id LIMIT ? OFFSET ?;",
+        """
+        SELECT id, timestamp, cust_id, notes
+        FROM orders
+        ORDER BY id
+        LIMIT ? OFFSET ?;
+        """,
         (limit, skip),
     ).fetchall()
     return [build_order_response(conn, dict(row)) for row in rows]
 
 
 @app.get("/orders/{id}", response_model=Order)
-def get_order(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def get_order(order_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)):
     order_row = fetch_row_or_404(
         conn,
         "SELECT id, timestamp, cust_id, notes FROM orders WHERE id = ?;",
-        (id,),
+        (order_id,),
         "Order not found",
     )
     return build_order_response(conn, order_row)
@@ -354,12 +408,14 @@ def get_order(id: int, conn: sqlite3.Connection = Depends(get_db)):
 
 @app.put("/orders/{id}", response_model=Order)
 def update_order(
-    id: int, order: OrderPayload, conn: sqlite3.Connection = Depends(get_db)
+    order_id: ResourceId,
+    order: OrderPayload,
+    conn: sqlite3.Connection = Depends(get_db),
 ):
     existing = fetch_row_or_404(
         conn,
         "SELECT id, timestamp FROM orders WHERE id = ?;",
-        (id,),
+        (order_id,),
         "Order not found",
     )
     validate_order_references(conn, order.cust_id, order.items)
@@ -369,26 +425,26 @@ def update_order(
     order_notes = order.notes or ""
     conn.execute(
         "UPDATE orders SET timestamp = ?, cust_id = ?, notes = ? WHERE id = ?;",
-        (order_timestamp, order.cust_id, order_notes, id),
+        (order_timestamp, order.cust_id, order_notes, order_id),
     )
-    conn.execute("DELETE FROM item_list WHERE order_id = ?;", (id,))
-    insert_order_items(conn, id, order.items)
+    conn.execute("DELETE FROM item_list WHERE order_id = ?;", (order_id,))
+    insert_order_items(conn, order_id, order.items)
     conn.commit()
 
     order_row = fetch_row_or_404(
         conn,
         "SELECT id, timestamp, cust_id, notes FROM orders WHERE id = ?;",
-        (id,),
+        (order_id,),
         "Order not found",
     )
     return build_order_response(conn, order_row)
 
 
 @app.delete("/orders/{id}")
-def delete_order(id: int, conn: sqlite3.Connection = Depends(get_db)):
+def delete_order(order_id: ResourceId, conn: sqlite3.Connection = Depends(get_db)):
     fetch_row_or_404(
-        conn, "SELECT id FROM orders WHERE id = ?;", (id,), "Order not found"
+        conn, "SELECT id FROM orders WHERE id = ?;", (order_id,), "Order not found"
     )
-    conn.execute("DELETE FROM orders WHERE id = ?;", (id,))
+    conn.execute("DELETE FROM orders WHERE id = ?;", (order_id,))
     conn.commit()
     return {"detail": "Order deleted"}

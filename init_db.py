@@ -1,7 +1,7 @@
 import argparse
 import json
-import sqlite3
 from pathlib import Path
+import sqlite3
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "db.sqlite"
@@ -20,7 +20,7 @@ def create_tables(cursor):
         CREATE TABLE customers (
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
-            phone TEXT NOT NULL
+            phone TEXT NOT NULL UNIQUE
         );
         """
     )
@@ -28,7 +28,7 @@ def create_tables(cursor):
         """
         CREATE TABLE items (
             id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
+            name TEXT NOT NULL UNIQUE,
             price REAL NOT NULL
         );
         """
@@ -37,7 +37,8 @@ def create_tables(cursor):
         """
         CREATE TABLE orders (
             id INTEGER PRIMARY KEY,
-            timestamp INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
+            timestamp INTEGER NOT NULL
+                DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
             cust_id INTEGER NOT NULL,
             notes TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (cust_id) REFERENCES customers(id) ON DELETE CASCADE
@@ -95,19 +96,20 @@ def seed_orders(cursor, orders):
     )
 
 
-def init_db(db_path=DEFAULT_DB_PATH, orders_path=DEFAULT_ORDERS_PATH, empty=False):
+def init_db(db_path=DEFAULT_DB_PATH, orders_path=DEFAULT_ORDERS_PATH, seed=False):
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
         cursor = conn.cursor()
         create_tables(cursor)
 
-        if not empty and orders_path is not None:
+        if seed and orders_path is not None:
             with open(orders_path, "r", encoding="utf-8") as file:
                 orders = json.load(file)
             seed_orders(cursor, orders)
 
         conn.commit()
+        conn.execute("VACUUM;")
     finally:
         conn.close()
 
@@ -129,13 +131,13 @@ def main():
         help="Path to the JSON file containing initial orders",
     )
     parser.add_argument(
-        "--empty",
+        "--seed",
         action="store_true",
-        help="Create empty tables without seeding sample orders",
+        help="Populate the database with orders from the JSON file",
     )
     args = parser.parse_args()
 
-    init_db(db_path=args.db, orders_path=args.orders, empty=args.empty)
+    init_db(db_path=args.db, orders_path=args.orders, seed=args.seed)
     print(f"Initialized database at {args.db}")
 
 
